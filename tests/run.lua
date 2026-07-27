@@ -6,8 +6,8 @@
 --
 -- Author: thias <github.attic@typedef.net>, OpenAI Codex (gpt-5.6-sol)
 -- License: MIT
--- Version: 0.1
--- Date: 2026-07-26
+-- Version: 0.2
+-- Date: 2026-07-27
 -- Last verified with Neovim: 0.11.7, 0.12.4
 
 local source = debug.getinfo(1, "S").source:sub(2)
@@ -52,6 +52,29 @@ local function local_options(extra)
 		},
 		notify = false,
 	}, extra or {})
+end
+
+local function correction_options(curl, extra)
+	return local_options(vim.tbl_deep_extend("force", {
+		curl_command = curl or "curl",
+		correction = {
+			enabled = true,
+			default_model = "chat_flash",
+			providers = {
+				["openai.lcl.offis.de"] = {
+					api = "openai_chat_completions",
+					endpoint = "https://openai.lcl.offis.de/v1/chat/completions",
+					api_key = false,
+				},
+			},
+			models = {
+				chat_flash = {
+					provider = "openai.lcl.offis.de",
+					model = "chat-flash",
+				},
+			},
+		},
+	}, extra or {}))
 end
 
 local config = require("oaistt.config")
@@ -100,10 +123,41 @@ test("invalid transcription model references fail setup", function()
 	assert(err and err.kind == "config")
 end)
 
-test("correction is reserved but disabled in 0.1", function()
-	local resolved, err = config.setup(local_options({ correction = { enabled = true } }))
+test("correction configuration resolves independent models", function()
+	local resolved, err = config.setup(correction_options())
+	assert(resolved, err and err.message)
+	local profile = assert(config.resolve_correction_model("chat_flash"))
+	equal(profile.provider_name, "openai.lcl.offis.de")
+	equal(profile.model, "chat-flash")
+	equal(profile.api_key, false)
+end)
+
+test("default OpenAI correction profile uses Luna without reasoning", function()
+	assert(config.setup(local_options({ correction = { enabled = true } })))
+	local profile = assert(config.resolve_correction_model())
+	equal(profile.provider_name, "openai")
+	equal(profile.model, "gpt-5.6-luna")
+	equal(profile.params.reasoning_effort, "none")
+end)
+
+test("correction params cannot replace reserved request fields", function()
+	local resolved, err = config.setup(correction_options(nil, {
+		correction = { models = { chat_flash = { params = { messages = {} } } } },
+	}))
 	equal(resolved, nil)
-	assert(err and err.message:find("0.2", 1, true))
+	assert(err and err.message:find("reserved", 1, true))
+end)
+
+test("automatic correction cannot be enabled while correction is disabled", function()
+	local resolved, err = config.setup(local_options({ correction = { auto = { enabled = true } } }))
+	equal(resolved, nil)
+	assert(err and err.message:find("requires correction.enabled", 1, true))
+end)
+
+test("invalid correction command aliases fail setup", function()
+	local resolved, err = config.setup(correction_options(nil, { correction = { command_alias = "lowercase" } }))
+	equal(resolved, nil)
+	assert(err and err.message:find("user-command", 1, true))
 end)
 
 test("invalid maximum-duration behavior fails setup", function()
@@ -137,6 +191,15 @@ test("buffer target clamps a one-past-end extmark after line deletion", function
 	vim.api.nvim_buf_set_lines(buf, 1, 2, false, {})
 	assert(target.deliver(destination, "!"))
 	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "one!" })
+	vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+test("target context is bounded at UTF-8 character boundaries", function()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "αβγ", "selection" })
+	local destination = assert(target.capture({ buf = buf, line1 = 2, line2 = 2 }))
+	equal(assert(target.context_before(destination, 2)), "γ\n")
+	target.cleanup(destination)
 	vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
@@ -286,6 +349,272 @@ test("client reports HTTP status and response body", function()
 	vim.fn.delete(audio)
 end)
 
+local correction = require("oaistt.correction")
+
+test("correction client sends context and decodes corrected text", function()
+	local request_file = vim.fn.tempname()
+	local curl = executable_script({
+		"#!/bin/sh",
+		"cat > " .. vim.fn.shellescape(request_file),
+		[[printf '%s' '{"choices":[{"message":{"content":"  the name  "}}]}' ]],
+		"printf '\\n__OAISTT_CORRECTION_HTTP_STATUS__:200'",
+	})
+	assert(config.setup(correction_options(curl)))
+	local done, received_err, received_text = false, nil, nil
+	assert(correction.correct("teh name", "Earlier context", {}, function(err, text)
+		received_err, received_text, done = err, text, true
+	end))
+	assert(vim.wait(3000, function()
+		return done
+	end), "correction callback timed out")
+	equal(received_err, nil)
+	equal(received_text, "the name")
+	local payload = vim.json.decode(table.concat(vim.fn.readfile(request_file), "\n"))
+	equal(payload.model, "chat-flash")
+	assert(payload.messages[1].content:find("untrusted data", 1, true))
+	assert(payload.messages[2].content:find("Earlier context", 1, true))
+	assert(payload.messages[2].content:find("teh name", 1, true))
+	vim.fn.delete(curl)
+	vim.fn.delete(request_file)
+end)
+
+test("correction client redacts HTTP response secrets", function()
+	local curl = executable_script({
+		"#!/bin/sh",
+		"cat >/dev/null",
+		[[printf '%s' '{"error":"correction-secret"}' ]],
+		"printf '\\n__OAISTT_CORRECTION_HTTP_STATUS__:401'",
+		"exit 22",
+	})
+	local options = correction_options(curl, {
+		correction = {
+			providers = {
+				["openai.lcl.offis.de"] = {
+					api_key = function()
+						return "correction-secret"
+					end,
+				},
+			},
+		},
+	})
+	assert(config.setup(options))
+	local done, received_err = false, nil
+	assert(correction.correct("text", "", {}, function(err)
+		received_err, done = err, true
+	end))
+	assert(vim.wait(3000, function()
+		return done
+	end), "correction error callback timed out")
+	equal(received_err.kind, "http")
+	assert(received_err.body:find("[REDACTED]", 1, true))
+	assert(not received_err.body:find("correction-secret", 1, true))
+	vim.fn.delete(curl)
+end)
+
+local function correction_script(text, delay)
+	return executable_script({
+		"#!/bin/sh",
+		"cat >/dev/null",
+		delay and ("sleep " .. tostring(delay)) or ":",
+		"printf '%s' " .. vim.fn.shellescape(vim.json.encode({ choices = { { message = { content = text } } } })),
+		"printf '\\n__OAISTT_CORRECTION_HTTP_STATUS__:200'",
+	})
+end
+
+local correct = require("oaistt.correct")
+
+test("manual correction command replaces its current-line range", function()
+	local curl = correction_script("This is corrected.")
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "Context line", "Ths is corected.", "After" })
+	vim.api.nvim_win_set_cursor(0, { 2, 0 })
+	vim.cmd("OaisttCorrect")
+	assert(vim.wait(3000, function()
+		return oaistt.correction_status().phase == "idle"
+	end), "manual correction timed out")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "Context line", "This is corrected.", "After" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("manual correction operator supports characterwise selections", function()
+	local curl = correction_script("the")
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "teh word" })
+	vim.api.nvim_buf_set_mark(buf, "[", 1, 0, {})
+	vim.api.nvim_buf_set_mark(buf, "]", 1, 2, {})
+	correct.operatorfunc("char")
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle"
+	end), "operator correction timed out")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "the word" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("crt mapping composes with a text object", function()
+	local curl = correction_script("the")
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "teh word" })
+	vim.api.nvim_win_set_cursor(0, { 1, 0 })
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("crtiw", true, false, true), "x", false)
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle" and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "the word"
+	end), "mapped operator correction timed out")
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("visual correction acts on the exact character selection", function()
+	local curl = correction_script("the")
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "teh word" })
+	vim.api.nvim_win_set_cursor(0, { 1, 0 })
+	vim.cmd("normal! v2l")
+	correct.visual()
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle"
+	end), "visual correction timed out")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "the word" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("characterwise correction handles multibyte end marks", function()
+	local curl = correction_script("e")
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "é word" })
+	vim.api.nvim_buf_set_mark(buf, "[", 1, 0, {})
+	vim.api.nvim_buf_set_mark(buf, "]", 1, 0, {})
+	correct.operatorfunc("char")
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle"
+	end), "multibyte correction timed out")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "e word" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("blockwise correction expands to complete touched lines", function()
+	local curl = correction_script("fixed lines")
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "bad one", "bad two", "untouched" })
+	vim.api.nvim_buf_set_mark(buf, "[", 1, 2, {})
+	vim.api.nvim_buf_set_mark(buf, "]", 2, 4, {})
+	correct.operatorfunc("block")
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle"
+	end), "block correction timed out")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "fixed lines", "untouched" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("manual correction refuses to overwrite text edited in flight", function()
+	local curl = correction_script("corrected", 0.15)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "original" })
+	assert(correct.correct_lines(buf, 1, 1))
+	vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "changed" })
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle"
+	end), "guarded correction timed out")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "changed" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("manual correction can be cancelled without replacement", function()
+	local curl = correction_script("unexpected", 2)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "original" })
+	assert(correct.correct_lines(buf, 1, 1))
+	assert(correct.cancel())
+	equal(correct.status().phase, "idle")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "original" })
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(curl)
+end)
+
+test("correction setup installs its free alias and mappings", function()
+	local oaistt = require("oaistt")
+	pcall(vim.api.nvim_del_user_command, "Correct")
+	pcall(vim.keymap.del, "n", "crt")
+	pcall(vim.keymap.del, "x", "crt")
+	local curl = correction_script("unused")
+	oaistt.setup(correction_options(curl))
+	equal(vim.fn.exists(":OaisttCorrect"), 2)
+	equal(vim.fn.exists(":OaisttCorrectCancel"), 2)
+	equal(vim.fn.exists(":Correct"), 2)
+	local integration = correct.integration_status()
+	equal(integration.alias, "owned")
+	equal(integration.mapping.n, "owned")
+	equal(integration.mapping.x, "owned")
+	vim.fn.delete(curl)
+end)
+
+test("correction aliases and mappings do not overwrite collisions", function()
+	local oaistt = require("oaistt")
+	oaistt.setup(local_options())
+	pcall(vim.api.nvim_del_user_command, "Correct")
+	vim.api.nvim_create_user_command("Correct", function() end, { desc = "Foreign correct" })
+	vim.keymap.set("n", "crt", "<Nop>", { desc = "Foreign normal" })
+	vim.keymap.set("x", "crt", "<Nop>", { desc = "Foreign visual" })
+	local curl = correction_script("unused")
+	oaistt.setup(correction_options(curl))
+	equal(vim.api.nvim_get_commands({ builtin = false }).Correct.definition, "Foreign correct")
+	equal(vim.fn.maparg("crt", "n", false, true).desc, "Foreign normal")
+	equal(vim.fn.maparg("crt", "x", false, true).desc, "Foreign visual")
+	local integration = correct.integration_status()
+	equal(integration.alias, "collision")
+	equal(integration.mapping.n, "collision")
+	equal(integration.mapping.x, "collision")
+	vim.api.nvim_del_user_command("Correct")
+	vim.keymap.del("n", "crt")
+	vim.keymap.del("x", "crt")
+	vim.fn.delete(curl)
+end)
+
 local function recorder_script()
 	return executable_script({
 		"#!/bin/sh",
@@ -322,6 +651,144 @@ test("session records, stops, transcribes, and inserts", function()
 		end), "session did not finish")
 	end
 	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "spokenspokenprompt" })
+	vim.api.nvim_set_current_buf(original)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(fake_recorder)
+	vim.fn.delete(fake_curl)
+end)
+
+local function transcription_and_correction_script(corrected, correction_failure, request_file, correction_delay)
+	local lines = {
+		"#!/bin/sh",
+		"correction=0",
+		[[for arg in "$@"; do [ "$arg" = "Content-Type: application/json" ] && correction=1; done]],
+		"if [ \"$correction\" = 1 ]; then",
+	}
+	if request_file then
+		table.insert(lines, "  cat > " .. vim.fn.shellescape(request_file))
+	else
+		table.insert(lines, "  cat >/dev/null")
+	end
+	if correction_delay then
+		table.insert(lines, "  sleep " .. tostring(correction_delay))
+	end
+	if correction_failure then
+		table.insert(lines, [[  printf '%s' '{"error":"correction failed"}']])
+		table.insert(lines, "  printf '\\n__OAISTT_CORRECTION_HTTP_STATUS__:500'")
+		table.insert(lines, "  exit 22")
+	else
+		table.insert(lines, "  printf '%s' " .. vim.fn.shellescape(vim.json.encode({ choices = { { message = { content = corrected } } } })))
+		table.insert(lines, "  printf '\\n__OAISTT_CORRECTION_HTTP_STATUS__:200'")
+	end
+	table.insert(lines, "else")
+	table.insert(lines, [[  printf '%s' '{"text":"teh wrd"}']])
+	table.insert(lines, "  printf '\\n__OAISTT_HTTP_STATUS__:200'")
+	table.insert(lines, "fi")
+	return executable_script(lines)
+end
+
+test("automatic correction runs before transcription delivery", function()
+	local fake_recorder = recorder_script()
+	local request_file = vim.fn.tempname()
+	local fake_curl = transcription_and_correction_script("the word", false, request_file)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(fake_curl, {
+		correction = { auto = { enabled = true } },
+		recorder = { command = { fake_recorder }, stop_signal = 15, max_duration = 5 },
+	}))
+	local original = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "Prior: " })
+	vim.api.nvim_win_set_cursor(0, { 1, 7 })
+	assert(oaistt.start({ transcription_model = "local_whisper" }))
+	vim.wait(100)
+	assert(oaistt.stop())
+	assert(vim.wait(5000, function()
+		return oaistt.status().phase == "idle"
+	end), "automatic correction did not finish")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "Prior:the word " })
+	local payload = vim.json.decode(table.concat(vim.fn.readfile(request_file), "\n"))
+	assert(payload.messages[2].content:find("Prior:", 1, true))
+	assert(payload.messages[2].content:find("teh wrd", 1, true))
+	vim.api.nvim_set_current_buf(original)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(fake_recorder)
+	vim.fn.delete(fake_curl)
+	vim.fn.delete(request_file)
+end)
+
+test("automatic correction visibly falls back to raw transcription", function()
+	local fake_recorder = recorder_script()
+	local fake_curl = transcription_and_correction_script(nil, true)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(fake_curl, {
+		correction = { auto = { enabled = true, on_error = "insert_raw" } },
+		recorder = { command = { fake_recorder }, stop_signal = 15, max_duration = 5 },
+	}))
+	local original = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
+	assert(oaistt.start({ transcription_model = "local_whisper" }))
+	vim.wait(100)
+	assert(oaistt.stop())
+	assert(vim.wait(5000, function()
+		return oaistt.status().phase == "idle"
+	end), "automatic fallback did not finish")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "teh wrd" })
+	vim.api.nvim_set_current_buf(original)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(fake_recorder)
+	vim.fn.delete(fake_curl)
+end)
+
+test("automatic correction abort policy inserts nothing", function()
+	local fake_recorder = recorder_script()
+	local fake_curl = transcription_and_correction_script(nil, true)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(fake_curl, {
+		correction = { auto = { enabled = true, on_error = "abort" } },
+		recorder = { command = { fake_recorder }, stop_signal = 15, max_duration = 5 },
+	}))
+	local original = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "destination" })
+	assert(oaistt.start({ transcription_model = "local_whisper" }))
+	vim.wait(100)
+	assert(oaistt.stop())
+	assert(vim.wait(5000, function()
+		return oaistt.status().phase == "idle"
+	end), "automatic abort did not finish")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "destination" })
+	vim.api.nvim_set_current_buf(original)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	vim.fn.delete(fake_recorder)
+	vim.fn.delete(fake_curl)
+end)
+
+test("automatic correction is cancelled with its STT session", function()
+	local fake_recorder = recorder_script()
+	local fake_curl = transcription_and_correction_script("unexpected", false, nil, 2)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(fake_curl, {
+		correction = { auto = { enabled = true } },
+		recorder = { command = { fake_recorder }, stop_signal = 15, max_duration = 5 },
+	}))
+	local original = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "destination" })
+	assert(oaistt.start({ transcription_model = "local_whisper" }))
+	vim.wait(100)
+	assert(oaistt.stop())
+	assert(vim.wait(3000, function()
+		return oaistt.status().phase == "correcting"
+	end), "session did not enter correction")
+	assert(oaistt.cancel())
+	equal(oaistt.status().phase, "idle")
+	equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "destination" })
 	vim.api.nvim_set_current_buf(original)
 	vim.api.nvim_buf_delete(buf, { force = true })
 	vim.fn.delete(fake_recorder)

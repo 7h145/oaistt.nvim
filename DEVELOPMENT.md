@@ -3,16 +3,16 @@
 
 ## Scope
 
-oaistt.nvim 0.1 is intentionally focused on one asynchronous pipeline:
+oaistt.nvim keeps two narrow asynchronous paths:
 
 ```text
-record WAV → upload for transcription → insert text
+record → transcribe → optional correction → insert
+selection → correction → guarded replacement
 ```
 
 The base plugin has no Lua dependencies and does not require audio
-conversion tools. Fidget integration is optional. Context-aware
-correction is reserved for 0.2 and should remain separately configurable
-from transcription providers and models.
+conversion tools. Fidget integration is optional. Correction remains
+separately configurable from transcription providers and models.
 
 ## Layout
 
@@ -20,6 +20,8 @@ from transcription providers and models.
 lua/oaistt/config.lua    defaults, validation, and profile/credential resolution
 lua/oaistt/recorder.lua  recorder selection and process control
 lua/oaistt/client.lua    curl multipart transcription client
+lua/oaistt/correction.lua correction prompt and Chat Completions client
+lua/oaistt/correct.lua   commands, mappings, ranges, guarded replacement
 lua/oaistt/target.lua    buffer, range, and terminal delivery
 lua/oaistt/ui.lua        Fidget, native, and notification progress
 lua/oaistt/init.lua      public API, commands, and session state machine
@@ -27,35 +29,49 @@ lua/oaistt/health.lua    :checkhealth oaistt
 tests/run.lua            dependency-free headless test suite
 ```
 
-Only one session may be active:
+Only one STT session may be active:
 
 ```text
-idle → recording → stopping → transcribing → idle
+idle → recording → stopping → transcribing → [correcting] → idle
 ```
 
-Recorder and curl handles, temporary audio, target state, and
-cancellation intent are owned by that session. Cleanup must remain
-idempotent on success, cancellation, and all error paths.
+Recorder and curl handles, temporary audio, target state, correction
+profile, and cancellation intent are owned by that session. One manual
+correction may run independently and may overlap an STT session. Cleanup
+must remain idempotent on success, cancellation, and all error paths.
 
 ## Architecture and invariants
 
 - Spawn processes with argv tables, never shell command strings.
-- Snapshot the model, language, and target when a session starts; reject
-  stale callbacks by session ID.
+- Snapshot models, language, and target when a session starts; reject stale
+  callbacks by operation or session ID.
 - Resolve credentials only when used and redact secrets from diagnostics.
 - Keep internal errors structured and notify only at public boundaries.
 - Delete only plugin-owned temporary files and make cleanup idempotent.
+- Share the text-only correction client between manual and automatic paths;
+  never implement automatic correction by temporarily inserting raw text.
+- Never overwrite foreign commands or mappings; report collisions through
+  `:checkhealth oaistt`.
 - Keep optional integrations from becoming base runtime dependencies.
 
-## Version 0.2 direction
+## Correction
 
-Add optional context-aware correction between transcription and
-delivery. Correction providers and models remain separate from
-transcription. Give the model bounded target context followed by
-dictation treated strictly as data; it should correct likely recognition
-errors without changing intent. Never execute or submit corrected text,
-and make privacy limits and failure fallback behavior explicit. The
-feature remains disabled by default.
+Manual correction captures bounded preceding context and an extmark range.
+It replaces text only if the range still matches its original snapshot.
+Characterwise and linewise ranges retain their shape; blockwise selections
+expand to all touched lines. `:OaisttCorrectCancel` cancels the one active
+manual request without changing its text.
+
+Automatic correction operates on the raw transcript before delivery and is
+owned by the STT session. Failure either inserts the uncorrected transcript
+with a warning or aborts, according to `correction.auto.on_error`. Context
+and dictation are untrusted data; corrected text is never executed or
+submitted. The feature remains disabled by default.
+
+`:OaisttCorrect` is canonical. Setup installs the `:Correct` alias and
+normal/visual `crt` mappings only when correction is enabled and the exact
+names are free. Lazy-loading placeholders must be gone before collision
+checks run.
 
 ## Tests
 
@@ -80,6 +96,8 @@ Real-world checks should additionally cover:
   microphone;
 - local unauthenticated and remote authenticated endpoints;
 - normal, insert, selected-range, and terminal destinations;
+- command, operator, visual, and automatic correction paths;
+- local and remote correction providers, cancellation, and raw fallback;
 - Fidget and native progress backends;
 - `:checkhealth oaistt` guidance.
 
@@ -106,8 +124,9 @@ Run the test suite on both supported Neovim versions.
 2. Smoke-test `require("oaistt").setup()` and `:checkhealth oaistt`.
 3. Verify README installation and configuration examples.
 4. Confirm source headers and `LICENSE` attribution.
-5. Commit on `main`, then tag the release (for example, `v0.1.0`).
-6. Push `main` and the tag and create GitHub release notes.
+5. Merge the reviewed development branch into `main` and wait for CI.
+6. Tag the release commit (for example, `v0.2.0`), push the tag, and create
+   GitHub release notes.
 
 ## Attribution
 

@@ -1,13 +1,13 @@
 --- oaistt.nvim
 --
--- Purpose: record speech and deliver OpenAI-compatible transcription in Neovim.
--- Strategy: coordinate one explicit, session-scoped async pipeline across configuration,
--- recorder, HTTP client, and stable editor targets.
+-- Purpose: transcribe speech and optionally correct text with context in Neovim.
+-- Strategy: coordinate explicit async transcription sessions and delegate guarded manual
+-- correction across narrow configuration, process, target, and UI modules.
 --
 -- Author: thias <github.attic@typedef.net>, OpenAI Codex (gpt-5.6-sol)
 -- License: MIT
--- Version: 0.1
--- Date: 2026-07-26
+-- Version: 0.2
+-- Date: 2026-07-27
 -- Last verified with Neovim: 0.11.7, 0.12.4
 
 local uv = vim.uv
@@ -15,6 +15,8 @@ local config = require("oaistt.config")
 local recorder = require("oaistt.recorder")
 local client = require("oaistt.client")
 local target = require("oaistt.target")
+local correction = require("oaistt.correction")
+local correct = require("oaistt.correct")
 local ui = require("oaistt.ui")
 
 local M = {}
@@ -77,6 +79,46 @@ local function usable_audio(path)
 	return stat and stat.type == "file" and stat.size > 0
 end
 
+local function deliver_transcription(session, text)
+	local ok, delivery_err = target.deliver(session.target, text)
+	if not ok then
+		finish(session, delivery_err)
+		return
+	end
+	finish(session, nil, "Transcription inserted")
+end
+
+local function begin_correction(session, text)
+	local correction_config = config.get().correction
+	local context, context_err = target.context_before(session.target, correction_config.context.max_chars)
+	if not context then
+		if correction_config.auto.on_error == "insert_raw" then
+			ui.notify("Automatic correction skipped: " .. error_message(context_err), vim.log.levels.WARN)
+			deliver_transcription(session, text)
+		else
+			finish(session, context_err)
+		end
+		return
+	end
+	session.phase = "correcting"
+	ui.update(session, ("Correcting with %s…"):format(session.correction_profile.name))
+	session.request = correction.correct(text, context, { profile = session.correction_profile }, function(err, corrected)
+		if not active or active.id ~= session.id or session.finished then
+			return
+		end
+		if err then
+			if correction_config.auto.on_error == "insert_raw" then
+				ui.notify("Automatic correction failed; inserting raw transcription: " .. error_message(err), vim.log.levels.WARN)
+				deliver_transcription(session, text)
+			else
+				finish(session, err)
+			end
+			return
+		end
+		deliver_transcription(session, corrected)
+	end)
+end
+
 local function begin_transcription(session)
 	if not active or active.id ~= session.id or session.finished then
 		return
@@ -100,12 +142,11 @@ local function begin_transcription(session)
 			finish(session, err)
 			return
 		end
-		local ok, delivery_err = target.deliver(session.target, text)
-		if not ok then
-			finish(session, delivery_err)
-			return
+		if config.get().correction.enabled and config.get().correction.auto.enabled then
+			begin_correction(session, text)
+		else
+			deliver_transcription(session, text)
 		end
-		finish(session, nil, "Transcription inserted")
 	end)
 end
 
@@ -176,6 +217,14 @@ function M.start(opts)
 		ui.notify(profile_err.message, vim.log.levels.ERROR)
 		return nil, profile_err
 	end
+	local correction_profile
+	if config.get().correction.enabled and config.get().correction.auto.enabled then
+		correction_profile, profile_err = config.resolve_correction_model(opts.correction_model)
+		if not correction_profile then
+			ui.notify(profile_err.message, vim.log.levels.ERROR)
+			return nil, profile_err
+		end
+	end
 	local destination, target_err = target.capture(opts.target or {})
 	if not destination then
 		ui.notify(target_err.message, vim.log.levels.ERROR)
@@ -187,6 +236,7 @@ function M.start(opts)
 		id = next_session_id,
 		phase = "recording",
 		profile = profile,
+		correction_profile = correction_profile,
 		target = destination,
 		audio_path = vim.fn.tempname() .. ".wav",
 		keep_audio = config.get().keep_audio,
@@ -249,8 +299,10 @@ function M.cancel()
 	session.intent = "cancel"
 	session.cancelled = true
 	stop_timer(session)
-	if session.phase == "transcribing" and session.request then
-		pcall(session.request.kill, session.request, 15)
+	if session.phase == "transcribing" or session.phase == "correcting" then
+		if session.request then
+			pcall(session.request.kill, session.request, 15)
+		end
 		finish(session)
 	elseif session.recorder then
 		local ok, err = recorder.stop(session.recorder, config.get().recorder.stop_signal)
@@ -302,6 +354,30 @@ function M.transcribe_file(path, opts, callback)
 	return client.transcribe(path, profile, opts, callback)
 end
 
+function M.correct(text, context, opts, callback)
+	return correction.correct(text, context, opts, callback)
+end
+
+function M.correct_range(range, opts)
+	return correct.correct_range(range, opts)
+end
+
+function M.correct_operator(opts)
+	return correct.operator_start(opts)
+end
+
+function M.correct_visual(opts)
+	return correct.visual(opts)
+end
+
+function M.cancel_correction()
+	return correct.cancel()
+end
+
+function M.correction_status()
+	return correct.status()
+end
+
 function M.status()
 	if not active then
 		return { phase = "idle" }
@@ -310,6 +386,7 @@ function M.status()
 		id = active.id,
 		phase = active.phase,
 		transcription_model = active.profile.name,
+		correction_model = active.correction_profile and active.correction_profile.name or nil,
 	}
 end
 
@@ -359,6 +436,7 @@ function M.setup(opts)
 		error("oaistt setup failed: " .. err.message)
 	end
 	create_commands()
+	correct.setup()
 	return M
 end
 

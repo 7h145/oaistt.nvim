@@ -1,13 +1,13 @@
 --- oaistt.nvim transcription targets
 --
--- Purpose: capture and later update a stable normal-buffer, range, or terminal target.
--- Strategy: use extmarks for editable buffers and retain terminal channels, validating
--- targets again before asynchronous delivery.
+-- Purpose: capture, contextualize, and update a stable buffer, range, or terminal target.
+-- Strategy: use extmarks for editable buffers, retain terminal channels, expose bounded
+-- preceding context, and validate targets again before asynchronous delivery.
 --
 -- Author: thias <github.attic@typedef.net>, OpenAI Codex (gpt-5.6-sol)
 -- License: MIT
--- Version: 0.1
--- Date: 2026-07-26
+-- Version: 0.2
+-- Date: 2026-07-27
 -- Last verified with Neovim: 0.11.7, 0.12.4
 
 local M = {}
@@ -85,6 +85,44 @@ local function set_text(target_value, start_position, end_position, replacement)
 		return nil, make_error("failed to update destination buffer: " .. tostring(err))
 	end
 	return true
+end
+
+local function truncate_preceding(text, max_chars)
+	if max_chars <= 0 or text == "" then
+		return ""
+	end
+	local count = vim.str_utfindex(text)
+	if count <= max_chars then
+		return text
+	end
+	local byte = vim.str_byteindex(text, count - max_chars)
+	return text:sub(byte + 1)
+end
+
+function M.context_before(target, max_chars)
+	max_chars = max_chars or 0
+	if not target or not target.buf or not vim.api.nvim_buf_is_valid(target.buf) then
+		return nil, make_error("destination buffer no longer exists")
+	end
+	local position
+	if target.kind == "buffer" then
+		position = mark_position(target, target.mark)
+	elseif target.kind == "range" then
+		position = mark_position(target, target.start_mark)
+	elseif target.kind == "terminal" then
+		local line_count = vim.api.nvim_buf_line_count(target.buf)
+		local line = vim.api.nvim_buf_get_lines(target.buf, line_count - 1, line_count, false)[1] or ""
+		position = { line_count - 1, #line }
+	end
+	if not position then
+		return nil, make_error("destination position no longer exists")
+	end
+	if max_chars <= 0 then
+		return ""
+	end
+	local first_row = math.max(0, position[1] - math.max(100, max_chars))
+	local parts = vim.api.nvim_buf_get_text(target.buf, first_row, 0, position[1], position[2], {})
+	return truncate_preceding(table.concat(parts, "\n"), max_chars)
 end
 
 function M.deliver(target, text)
