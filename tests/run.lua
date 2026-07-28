@@ -411,6 +411,39 @@ test("correction client redacts HTTP response secrets", function()
 	vim.fn.delete(curl)
 end)
 
+test("correction client reports malformed JSON without leaking secrets", function()
+	local curl = executable_script({
+		"#!/bin/sh",
+		"cat >/dev/null",
+		"printf '%s' 'not-json correction-secret'",
+		"printf '\\n__OAISTT_CORRECTION_HTTP_STATUS__:200'",
+	})
+	local options = correction_options(curl, {
+		correction = {
+			providers = {
+				["openai.lcl.offis.de"] = {
+					api_key = function()
+						return "correction-secret"
+					end,
+				},
+			},
+		},
+	})
+	assert(config.setup(options))
+	local done, received_err, received_text = false, nil, nil
+	assert(correction.correct("text", "context", {}, function(err, text)
+		received_err, received_text, done = err, text, true
+	end))
+	assert(vim.wait(3000, function()
+		return done
+	end), "malformed correction callback timed out")
+	equal(received_text, nil)
+	equal(received_err.kind, "response")
+	assert(received_err.body:find("[REDACTED]", 1, true))
+	assert(not received_err.body:find("correction-secret", 1, true))
+	vim.fn.delete(curl)
+end)
+
 local function correction_script(text, delay)
 	return executable_script({
 		"#!/bin/sh",
@@ -559,6 +592,24 @@ test("manual correction refuses to overwrite text edited in flight", function()
 	vim.fn.delete(curl)
 end)
 
+test("manual correction handles target buffer deletion in flight", function()
+	local curl = correction_script("unexpected", 0.15)
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl))
+	local original_buf = vim.api.nvim_get_current_buf()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_set_current_buf(buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "original" })
+	assert(correct.correct_lines(buf, 1, 1))
+	vim.api.nvim_set_current_buf(original_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	assert(vim.wait(3000, function()
+		return correct.status().phase == "idle"
+	end), "deleted-buffer correction timed out")
+	assert(not vim.api.nvim_buf_is_valid(buf))
+	vim.fn.delete(curl)
+end)
+
 test("manual correction can be cancelled without replacement", function()
 	local curl = correction_script("unexpected", 2)
 	local oaistt = require("oaistt")
@@ -612,6 +663,42 @@ test("correction aliases and mappings do not overwrite collisions", function()
 	vim.api.nvim_del_user_command("Correct")
 	vim.keymap.del("n", "crt")
 	vim.keymap.del("x", "crt")
+	vim.fn.delete(curl)
+end)
+
+test("health output does not resolve or expose credential functions", function()
+	local curl = correction_script("unused")
+	local resolved = false
+	local oaistt = require("oaistt")
+	oaistt.setup(correction_options(curl, {
+		correction = {
+			providers = {
+				["openai.lcl.offis.de"] = {
+					api_key = function()
+						resolved = true
+						return "health-secret"
+					end,
+				},
+			},
+		},
+	}))
+	local methods = { "start", "ok", "info", "warn", "error" }
+	local original, reports = {}, {}
+	for _, method in ipairs(methods) do
+		original[method] = vim.health[method]
+		vim.health[method] = function(message, advice)
+			table.insert(reports, tostring(message) .. vim.inspect(advice))
+		end
+	end
+	local ok, health_err = xpcall(require("oaistt.health").check, debug.traceback)
+	for _, method in ipairs(methods) do
+		vim.health[method] = original[method]
+	end
+	assert(ok, health_err)
+	assert(not resolved, "health check resolved a credential function")
+	local output = table.concat(reports, "\n")
+	assert(not output:find("health-secret", 1, true))
+	assert(output:find("uses an API-key function", 1, true))
 	vim.fn.delete(curl)
 end)
 
