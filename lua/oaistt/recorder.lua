@@ -6,8 +6,8 @@
 --
 -- Author: thias <github.attic@typedef.net>, OpenAI Codex (gpt-5.6-sol)
 -- License: MIT
--- Version: 0.1
--- Date: 2026-07-26
+-- Version: 0.2
+-- Date: 2026-07-27
 -- Last verified with Neovim: 0.11.7, 0.12.4
 
 local M = {}

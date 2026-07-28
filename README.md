@@ -137,11 +137,14 @@ extra newline, so it can be reviewed before submission.
 After enabling correction, use it independently on existing text:
 
 ```text
-:Correct              correct the current line
-:'<,'>Correct          correct a line range
-crt{motion}            correct a motion or text object
-visual selection, crt  correct the exact selection
+:OaisttCorrect              correct the current line
+:'<,'>OaisttCorrect          correct a line range
+crt{motion}                  correct a motion or text object
+visual selection, crt        correct the exact selection
 ```
+
+When its name is free, `:Correct` is a shorter alias for the canonical
+`:OaisttCorrect` command.
 
 For example, `crtiw` corrects the word under the cursor and `crtap`
 corrects a paragraph. Blockwise selections correct all complete lines
@@ -190,7 +193,8 @@ oaistt.nvim never overwrites an existing `:Correct` or `crt` mapping.
 `:checkhealth oaistt` reports collisions. Because requests are
 asynchronous, extmarks track the selected range; if its text changes
 before the response arrives, oaistt.nvim aborts instead of overwriting
-new edits.
+new edits. Only one manual correction can run at a time, independently of
+an active dictation session.
 
 Set `correction.auto.enabled = true` to correct each transcription before
 delivery. Automatic failures warn and insert the raw transcription by
@@ -204,6 +208,8 @@ load triggers when correction is enabled:
 {
   "7h145/oaistt.nvim",
   cmd = {
+    "Oaistt",
+    "OaisttCancel",
     "OaisttCorrect",
     "OaisttCorrectCancel",
   },

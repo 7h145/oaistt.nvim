@@ -59,18 +59,18 @@ local function correction_options(curl, extra)
 		curl_command = curl or "curl",
 		correction = {
 			enabled = true,
-			default_model = "chat_flash",
+			default_model = "example_correction",
 			providers = {
-				["openai.lcl.offis.de"] = {
+				["chat.example.test"] = {
 					api = "openai_chat_completions",
-					endpoint = "https://openai.lcl.offis.de/v1/chat/completions",
+					endpoint = "https://chat.example.test/v1/chat/completions",
 					api_key = false,
 				},
 			},
 			models = {
-				chat_flash = {
-					provider = "openai.lcl.offis.de",
-					model = "chat-flash",
+				example_correction = {
+					provider = "chat.example.test",
+					model = "example-chat",
 				},
 			},
 		},
@@ -126,9 +126,9 @@ end)
 test("correction configuration resolves independent models", function()
 	local resolved, err = config.setup(correction_options())
 	assert(resolved, err and err.message)
-	local profile = assert(config.resolve_correction_model("chat_flash"))
-	equal(profile.provider_name, "openai.lcl.offis.de")
-	equal(profile.model, "chat-flash")
+	local profile = assert(config.resolve_correction_model("example_correction"))
+	equal(profile.provider_name, "chat.example.test")
+	equal(profile.model, "example-chat")
 	equal(profile.api_key, false)
 end)
 
@@ -142,7 +142,7 @@ end)
 
 test("correction params cannot replace reserved request fields", function()
 	local resolved, err = config.setup(correction_options(nil, {
-		correction = { models = { chat_flash = { params = { messages = {} } } } },
+		correction = { models = { example_correction = { params = { messages = {} } } } },
 	}))
 	equal(resolved, nil)
 	assert(err and err.message:find("reserved", 1, true))
@@ -370,7 +370,7 @@ test("correction client sends context and decodes corrected text", function()
 	equal(received_err, nil)
 	equal(received_text, "the name")
 	local payload = vim.json.decode(table.concat(vim.fn.readfile(request_file), "\n"))
-	equal(payload.model, "chat-flash")
+	equal(payload.model, "example-chat")
 	assert(payload.messages[1].content:find("untrusted data", 1, true))
 	assert(payload.messages[2].content:find("Earlier context", 1, true))
 	assert(payload.messages[2].content:find("teh name", 1, true))
@@ -389,7 +389,7 @@ test("correction client redacts HTTP response secrets", function()
 	local options = correction_options(curl, {
 		correction = {
 			providers = {
-				["openai.lcl.offis.de"] = {
+				["chat.example.test"] = {
 					api_key = function()
 						return "correction-secret"
 					end,
@@ -421,7 +421,7 @@ test("correction client reports malformed JSON without leaking secrets", functio
 	local options = correction_options(curl, {
 		correction = {
 			providers = {
-				["openai.lcl.offis.de"] = {
+				["chat.example.test"] = {
 					api_key = function()
 						return "correction-secret"
 					end,
@@ -673,7 +673,7 @@ test("health output does not resolve or expose credential functions", function()
 	oaistt.setup(correction_options(curl, {
 		correction = {
 			providers = {
-				["openai.lcl.offis.de"] = {
+				["chat.example.test"] = {
 					api_key = function()
 						resolved = true
 						return "health-secret"
